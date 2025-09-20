@@ -1,2 +1,2 @@
-telethon
-python-dotenv
+python-dotenv>=1.0,<2
+telethon>=1.40,<2

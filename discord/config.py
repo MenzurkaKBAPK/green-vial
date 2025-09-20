@@ -1,50 +1,115 @@
+"""Discord bot configuration loaded from environment variables."""
+
 import logging
 import os
+from pathlib import Path
+from urllib.parse import quote_plus
+
+from dotenv import load_dotenv
+
+ROOT_DOTENV = Path(__file__).resolve().parents[1] / ".env"
+load_dotenv(ROOT_DOTENV if ROOT_DOTENV.exists() else None)
 
 
-def env(key, or_else=None):
-    return os.getenv(key) or or_else
+def env(key: str, default: str | None = None) -> str | None:
+    """Read a non-empty environment variable.
+
+    Args:
+        key: Environment variable name.
+        default: Value returned when the variable is absent or empty.
+
+    Returns:
+        The configured value or ``default``.
+    """
+    return os.getenv(key) or default
 
 
-def get_database_url():
-    user = env("POSTGRES_USER")
-    password = env("POSTGRES_PASSWORD")
-    host = env("POSTGRES_HOST", "localhost")
-    port = env("POSTGRES_PORT", "5432")
-    db_name = env("POSTGRES_DB")
+def parse_bool(value: str | None, default: bool = False) -> bool:
+    """Convert a conventional environment value to a boolean.
 
-    if all([user, password, host, port, db_name]):
-        return f"postgresql://{user}:{password}@{host}:{port}/{db_name}"
+    Args:
+        value: Text such as ``true``, ``false``, ``1``, or ``0``.
+        default: Value used when ``value`` is missing.
 
-    return env("DATABASE_URL", "sqlite:///db/main.db?check_same_thread=False")
+    Returns:
+        Parsed boolean value.
+
+    Raises:
+        ValueError: If the supplied text is not a recognized boolean.
+    """
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean value: {value!r}")
 
 
-DEBUG = eval(str(env("DEBUG")))
+def get_database_url() -> str:
+    """Build a psycopg connection URL for the remote PostgreSQL database.
+
+    ``DATABASE_URL`` can override the individual ``DB_*`` variables. Password,
+    user, and database components are URL-escaped so special characters remain
+    valid.
+
+    Returns:
+        A SQLAlchemy-compatible PostgreSQL URL.
+
+    Raises:
+        RuntimeError: If one or more required ``DB_*`` variables are missing.
+        ValueError: If ``DB_PORT`` is not a valid TCP port.
+    """
+    database_url = env("DATABASE_URL")
+    if database_url:
+        return database_url
+
+    values = {
+        "DB_NAME": env("DB_NAME"),
+        "DB_HOST": env("DB_HOST"),
+        "DB_PORT": env("DB_PORT"),
+        "DB_USER": env("DB_USER"),
+        "DB_PASSWORD": env("DB_PASSWORD"),
+    }
+    missing = [key for key, value in values.items() if value is None]
+    if missing:
+        raise RuntimeError("Missing required database variables: " + ", ".join(missing))
+
+    port = int(values["DB_PORT"])
+    if not 1 <= port <= 65535:
+        raise ValueError("DB_PORT must be between 1 and 65535")
+
+    sslmode = quote_plus(env("DB_SSLMODE", "prefer"))
+    return (
+        "postgresql+psycopg://"
+        f"{quote_plus(values['DB_USER'])}:{quote_plus(values['DB_PASSWORD'])}"
+        f"@{values['DB_HOST']}:{port}/{quote_plus(values['DB_NAME'])}"
+        f"?sslmode={sslmode}"
+    )
+
+
+DEBUG = parse_bool(env("DS_DEBUG"))
+DB_ECHO = parse_bool(env("DB_ECHO"))
 
 DATABASE_URL = get_database_url()
 DISCORD_TOKEN = env("DISCORD_TOKEN")
 APPLICATION_ID = env("APPLICATION_ID")
+_owner_id = env("DISCORD_OWNER_ID")
+DISCORD_OWNER_ID = int(_owner_id) if _owner_id else None
 YANDEX_CLOUD_CATALOG = env("YANDEX_CLOUD_CATALOG")
 YANDEX_API_KEY = env("YANDEX_API_KEY")
 YANDEX_GPT_MODEL = env("YANDEX_GPT_MODEL")
+DISCORD_GUILD_ID = int(env("DISCORD_GUILD_ID", "720193412485349437"))
+EMISSION_CHANNEL_ID = int(env("EMISSION_CHANNEL_ID", "1202743067816362034"))
 
-if DEBUG:
-    LOGGING_LEVEL = logging.DEBUG
-else:
-    LOGGING_LEVEL = logging.INFO
+LOGGING_LEVEL = logging.DEBUG if DEBUG else logging.INFO
 
-PERMISSIONS = {
-    "SYNC": 0,
-    "GIVE_PERMISSION": 1,
-    "REMOVE_PERMISSIONS": 2,
-    "DRUGS": 3
-}
+PERMISSIONS = {"SYNC": 0, "GIVE_PERMISSION": 1, "REMOVE_PERMISSIONS": 2, "DRUGS": 3}
 PERMISSION_LEVELS = {
     0: ("Menzurka", list(PERMISSIONS.values())),
     1: ("Admin", list(PERMISSIONS.values())),
     2: ("Moderator", [0, 3]),
-    3: ("Helper", [3])
+    3: ("Helper", [3]),
 }
-CHANNEL_TYPES = {
-    "NEW_CHANNEL": 0
-}
+CHANNEL_TYPES = {"NEW_CHANNEL": 0}
