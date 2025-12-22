@@ -1,15 +1,21 @@
-import json
+"""Synchronous Yandex GPT API client used from a worker thread."""
 
 import requests
-
-
 from config import YANDEX_API_KEY, YANDEX_CLOUD_CATALOG, YANDEX_GPT_MODEL
 
 
-def yagpt_interact(user_prompt):
-    system_prompt = (
-        "Желательно отвечай (по возможности правильно)"
-    )
+def yagpt_interact(user_prompt: str) -> str:
+    """Request one completion from Yandex GPT.
+
+    Args:
+        user_prompt: Prompt text provided by a Discord user.
+
+    Returns:
+        Generated response text, or a user-facing error message.
+    """
+    if not all([YANDEX_API_KEY, YANDEX_CLOUD_CATALOG, YANDEX_GPT_MODEL]):
+        return "Сервис Yandex GPT не настроен."
+    system_prompt = "Желательно отвечай (по возможности правильно)"
     body = {
         "modelUri": f"gpt://{YANDEX_CLOUD_CATALOG}/{YANDEX_GPT_MODEL}/latest",
         "completionOptions": {
@@ -27,13 +33,10 @@ def yagpt_interact(user_prompt):
         "Content-Type": "application/json",
         "Authorization": f"Api-Key {YANDEX_API_KEY}",
     }
-    response = requests.post(url, headers=headers, json=body)
-
-    if response.status_code != 200:
-        return "ERROR"
-
-    response_json = json.loads(response.text)
-    answer = response_json["result"]["alternatives"][0]["message"]["text"]
-    if len(answer) == 0:
-        return "ERROR"
-    return answer
+    try:
+        response = requests.post(url, headers=headers, json=body, timeout=30)
+        response.raise_for_status()
+        answer = response.json()["result"]["alternatives"][0]["message"]["text"]
+    except (requests.RequestException, KeyError, IndexError, TypeError, ValueError):
+        return "Не удалось получить ответ от Yandex GPT."
+    return answer or "Yandex GPT вернул пустой ответ."

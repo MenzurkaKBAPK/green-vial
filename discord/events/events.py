@@ -1,8 +1,8 @@
-import datetime
-from random import choice, randint
+"""Discord gateway event implementations."""
 
-import discord
-from sqlalchemy.orm import Session
+import datetime
+import logging
+from random import choice, randint
 
 from config import CHANNEL_TYPES
 from data.channels import Channels
@@ -11,188 +11,186 @@ from data.phrases import Phrase
 from data.servers import Server
 from data.stats import Stats
 from data.users import User
-from methods import (
-    Bot,
-    create_channel,
-    delete_channel,
-    get_key_by_value,
-    save_channel_data,
-)
+from methods import Bot, create_channel, delete_channel, get_key_by_value
+from sqlalchemy.orm import Session, joinedload
+
+import discord
+
+logger = logging.getLogger(__name__)
+MSC = datetime.timezone(datetime.timedelta(hours=3))
 
 
-MSC = datetime.timezone(
-    datetime.timedelta(hours=3)
-)
+async def on_message(
+    msg: discord.Message,
+    client: Bot,
+    unsorted_data: dict[tuple[int, int], int],
+    db_sess: Session,
+) -> None:
+    """Process commands, count guild messages, and occasionally send a phrase.
 
-
-async def on_message(msg: discord.Message,
-                     client: Bot,
-                     unsorted_data: dict,
-                     db_sess: Session):
+    Args:
+        msg: Incoming Discord message.
+        client: Running Discord bot.
+        unsorted_data: In-memory message counters awaiting persistence.
+        db_sess: Active SQLAlchemy session.
+    """
     if msg.author == client.user:
         return
-
     await client.process_commands(msg)
+    if msg.guild is None:
+        return
 
-    unsorted_data[(msg.guild.id, msg.author.id)] = unsorted_data.get(
-        (msg.guild.id, msg.author.id), 0) + 1
+    key = (msg.guild.id, msg.author.id)
+    unsorted_data[key] = unsorted_data.get(key, 0) + 1
 
     if randint(1, 1000) == 348:
-        funny_phrases = db_sess.query(Phrase).all()
-        response = choice(funny_phrases).phrase.replace("\\n", "\n")
-        await msg.channel.send(response)
+        phrases = db_sess.query(Phrase).all()
+        if phrases:
+            await msg.channel.send(choice(phrases).phrase.replace("\\n", "\n"))
 
 
-async def on_send_dms(bot: Bot,
-                      db_sess: Session):
+async def on_send_dms(bot: Bot, db_sess: Session) -> None:
+    """Deliver due direct messages and remove only successfully sent records.
+
+    Args:
+        bot: Running Discord bot.
+        db_sess: Active SQLAlchemy session.
+    """
     now = datetime.datetime.now(MSC)
-    delayed_messages = db_sess.query(DelayedMessage).filter().all()
-    for dm in delayed_messages:
-        dm_datetime = datetime.datetime(
-            year=dm.year,
-            month=dm.month,
-            day=dm.day,
-            hour=dm.hour,
-            minute=dm.minute,
-            tzinfo=MSC
+    delayed_messages = (
+        db_sess.query(DelayedMessage)
+        .options(
+            joinedload(DelayedMessage.from_user),
+            joinedload(DelayedMessage.to_user),
         )
-        if dm_datetime > now:
+        .all()
+    )
+    for delayed_message in delayed_messages:
+        delivery_time = datetime.datetime(
+            year=delayed_message.year,
+            month=delayed_message.month,
+            day=delayed_message.day,
+            hour=delayed_message.hour,
+            minute=delayed_message.minute,
+            tzinfo=MSC,
+        )
+        if delivery_time > now:
             continue
-        user = await bot.fetch_user(f"{dm.to_user_id}")
-        content = (
-            f"Сообщение от <@{dm.from_user_id}>\n>>> {dm.message}"
-        )
-        await discord.DMChannel.send(user, content)
-        db_sess.delete(dm)
-    db_sess.commit()
+        try:
+            recipient = await bot.fetch_user(delayed_message.to_user.user_id)
+            await recipient.send(
+                f"Сообщение от <@{delayed_message.from_user.user_id}>\n"
+                f">>> {delayed_message.message}"
+            )
+        except discord.HTTPException:
+            logger.exception("Unable to deliver delayed message %s", delayed_message.id)
+            continue
+        db_sess.delete(delayed_message)
 
 
 async def on_voice_state_update(
-        member: discord.Member,
-        before: discord.VoiceState,
-        after: discord.VoiceState,
-        db_sess: Session,
-        private_channels: dict,
-        private_channels_list: dict):
-    if after.channel:
-        server_id = member.guild.id
-        channel_id = after.channel.id
+    member: discord.Member,
+    before: discord.VoiceState,
+    after: discord.VoiceState,
+    db_sess: Session,
+    private_channels: dict[int, tuple[int, int]],
+    private_channels_list: set[tuple[int, int]],
+) -> None:
+    """Create personal voice channels and remove them when they become empty.
 
-        guild = db_sess.query(Server).filter_by(
-            server_id=server_id
-        ).first()
-        if not guild:
-            return
-
-        channel = db_sess.query(Channels).filter_by(
-            server_id=guild.id,
-            channel_id=channel_id,
-            channel_type=CHANNEL_TYPES["NEW_CHANNEL"]).first()
-
-        if channel:
-            new_voice_channel = await create_channel(
-                member=member,
-                voice_state=after,
-                db_sess=db_sess
+    Args:
+        member: Member whose voice state changed.
+        before: Previous voice state.
+        after: New voice state.
+        db_sess: Active SQLAlchemy session.
+        private_channels: Owner-to-channel mapping for live private channels.
+        private_channels_list: Set of live private channel identifiers.
+    """
+    if after.channel is not None:
+        server = db_sess.query(Server).filter_by(server_id=member.guild.id).first()
+        lobby = None
+        if server is not None:
+            lobby = (
+                db_sess.query(Channels)
+                .filter_by(
+                    server_id=server.id,
+                    channel_id=after.channel.id,
+                    channel_type=CHANNEL_TYPES["NEW_CHANNEL"],
+                )
+                .first()
             )
+        if lobby is not None:
+            new_channel = await create_channel(member, after, db_sess)
+            await member.move_to(new_channel)
+            channel_key = (member.guild.id, new_channel.id)
+            private_channels[member.id] = channel_key
+            private_channels_list.add(channel_key)
 
-            await member.move_to(new_voice_channel)
+    if before.channel is None:
+        return
+    channel_key = (member.guild.id, before.channel.id)
+    if channel_key not in private_channels.values() or before.channel.members:
+        return
 
-            private_channels[member.id] = (server_id, new_voice_channel.id)
-            private_channels_list.add((server_id, new_voice_channel.id))
-
-    if before.channel:
-        server_id = member.guild.id
-        channel_id = before.channel.id
-
-        if (server_id, channel_id) in private_channels.values() \
-           and not before.channel.members:
-
-            owner_id = get_key_by_value(
-                private_channels, (server_id, channel_id))
-            await delete_channel(
-                member=member,
-                owner_id=owner_id,
-                voice_state=before,
-                db_sess=db_sess
-            )
-
-            try:
-                del private_channels[owner_id]
-            except KeyError:
-                pass
-            try:
-                private_channels_list.remove((server_id, channel_id))
-            except KeyError:
-                pass
+    owner_id = get_key_by_value(private_channels, channel_key)
+    await delete_channel(member, before, owner_id, db_sess)
+    if owner_id is not None:
+        private_channels.pop(owner_id, None)
+    private_channels_list.discard(channel_key)
 
 
-async def on_guild_channel_delete(channel,
-                                  db_sess: Session,
-                                  private_channels: dict,
-                                  private_channels_list: dict):
-    if isinstance(channel, discord.VoiceChannel):
-        guild_id = channel.guild.id
-        channel_id = channel.id
-        if (guild_id, channel_id) in private_channels.values():
-            owner_id = get_key_by_value(
-                private_channels, (guild_id, channel_id))
-            if owner_id is None:
-                return
+async def on_guild_channel_delete(
+    channel: discord.abc.GuildChannel,
+    db_sess: Session,
+    private_channels: dict[int, tuple[int, int]],
+    private_channels_list: set[tuple[int, int]],
+) -> None:
+    """Forget runtime state when a managed channel is deleted externally.
 
-            user_id = db_sess.query(User).filter_by(
-                user_id=owner_id
-            ).first().id
-            guild_id = db_sess.query(Server).filter_by(
-                server_id=channel.guild.id
-            ).first().id
-
-            await save_channel_data(
-                channel=channel,
-                user_id=user_id,
-                guild_id=guild_id,
-                db_sess=db_sess
-            )
-
-            try:
-                del private_channels[owner_id]
-            except KeyError:
-                pass
-            try:
-                private_channels_list.remove((guild_id, channel_id))
-            except KeyError:
-                pass
+    Args:
+        channel: Deleted Discord guild channel.
+        db_sess: Active SQLAlchemy session.
+        private_channels: Owner-to-channel mapping for live private channels.
+        private_channels_list: Set of live private channel identifiers.
+    """
+    del db_sess
+    if not isinstance(channel, discord.VoiceChannel):
+        return
+    channel_key = (channel.guild.id, channel.id)
+    owner_id = get_key_by_value(private_channels, channel_key)
+    if owner_id is not None:
+        private_channels.pop(owner_id, None)
+    private_channels_list.discard(channel_key)
 
 
-def on_stats_update(db_sess: Session):
-    for key, value in unsorted_data.items():
-        key = tuple(map(str, key))
-        server = db_sess.query(Server).filter(
-            Server.server_id == key[0]
-        ).first()
-        if not server:
-            server = Server(
-                server_id=key[0]
-            )
+def on_stats_update(
+    db_sess: Session, unsorted_data: dict[tuple[int, int], int]
+) -> None:
+    """Merge an in-memory message-count snapshot into the database.
+
+    Args:
+        db_sess: Active SQLAlchemy session.
+        unsorted_data: Snapshot mapping ``(guild_id, user_id)`` to counts.
+    """
+    for (server_snowflake, user_snowflake), value in unsorted_data.items():
+        server = db_sess.query(Server).filter_by(server_id=server_snowflake).first()
+        if server is None:
+            server = Server(server_id=server_snowflake)
             db_sess.add(server)
-        user = db_sess.query(User).filter(
-            User.user_id == key[1]
-        ).first()
-        if not user:
-            user = User(user_id=key[1])
+            db_sess.flush()
+
+        user = db_sess.query(User).filter_by(user_id=user_snowflake).first()
+        if user is None:
+            user = User(user_id=user_snowflake)
             db_sess.add(user)
-        stats = db_sess.query(Stats).filter(
-            Stats.user_id == user.id,
-            Stats.server_id == server.id
-        ).first()
-        if not stats:
-            stats = Stats(
-                user_id=user.id,
-                server_id=server.id,
-                message_count=value
+            db_sess.flush()
+
+        stats = (
+            db_sess.query(Stats).filter_by(user_id=user.id, server_id=server.id).first()
+        )
+        if stats is None:
+            db_sess.add(
+                Stats(user_id=user.id, server_id=server.id, message_count=value)
             )
-            db_sess.add(stats)
         else:
             stats.message_count += value
-    db_sess.commit()
-    unsorted_data = dict()

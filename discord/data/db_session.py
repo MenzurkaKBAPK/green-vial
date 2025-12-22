@@ -1,32 +1,89 @@
-import os
+"""SQLAlchemy engine and transactional session management."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import sqlalchemy as sa
 import sqlalchemy.orm as orm
+from config import DB_ECHO
 from sqlalchemy.orm import Session
-
-debug = False
 
 SqlAlchemyBase = orm.declarative_base()
 __factory = None
+__engine = None
 
 
-def global_init(db_url):
-    global __factory
+def global_init(db_url: str) -> None:
+    """Initialize the engine and create tables missing from an empty database.
+
+    Args:
+        db_url: SQLAlchemy database URL.
+
+    Raises:
+        ValueError: If ``db_url`` is empty.
+    """
+    global __engine, __factory
 
     if __factory:
         return
 
     if not db_url:
-        raise Exception("Необходимо указать URL базы данных через аргумент")
+        raise ValueError("Необходимо указать URL базы данных через аргумент")
 
-    engine = sa.create_engine(db_url, echo=debug)
-    __factory = orm.sessionmaker(bind=engine)
+    __engine = sa.create_engine(
+        db_url,
+        echo=DB_ECHO,
+        pool_pre_ping=True,
+    )
+    __factory = orm.sessionmaker(
+        bind=__engine,
+        expire_on_commit=False,
+    )
 
-    from . import __all_models
+    from . import __all_models  # noqa: F401
 
-    SqlAlchemyBase.metadata.create_all(engine)
+    SqlAlchemyBase.metadata.create_all(__engine)
 
 
 def create_session() -> Session:
-    global __factory
+    """Create a database session from the initialized factory.
+
+    Returns:
+        A new SQLAlchemy session.
+
+    Raises:
+        RuntimeError: If :func:`global_init` has not been called.
+    """
+    if __factory is None:
+        raise RuntimeError("Database is not initialized")
     return __factory()
+
+
+@contextmanager
+def session_scope() -> Iterator[Session]:
+    """Provide a transaction that commits or rolls back atomically.
+
+    Yields:
+        A session valid for the duration of the context manager.
+
+    Raises:
+        Exception: Re-raised after the transaction is rolled back.
+    """
+    session = create_session()
+    try:
+        yield session
+        session.commit()
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+def dispose() -> None:
+    """Dispose the current engine and reset module state for clean shutdown."""
+    global __engine, __factory
+    if __engine is not None:
+        __engine.dispose()
+    __engine = None
+    __factory = None
