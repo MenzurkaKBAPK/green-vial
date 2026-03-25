@@ -1,236 +1,287 @@
+"""Telegram bot entry point and tag-command handlers."""
+
 import json
 import logging
 import logging.handlers
 import os
-from time import sleep
+from pathlib import Path
+from typing import Any
 
-from telethon import TelegramClient, errors, events
+from config import API_HASH, API_ID, API_TOKEN, LOGGING_LEVEL, TAGS_FILE
+from telethon import TelegramClient, events
 
-from config import (
-    API_HASH,
-    API_ID,
-    API_TOKEN,
-    LOGGING_LEVEL
-)
+TagStore = dict[int, dict[str, list[str]]]
+tags: TagStore = {}
 
 
-logging.basicConfig(level=LOGGING_LEVEL)
-logger = logging.getLogger("telethon")
-logger.setLevel(LOGGING_LEVEL)
+def configure_logging() -> None:
+    """Configure console and rotating UTF-8 file logs for Telethon."""
+    log_dir = Path("logs")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(level=LOGGING_LEVEL)
+    logger = logging.getLogger("telethon")
+    logger.setLevel(LOGGING_LEVEL)
+    if any(
+        isinstance(handler, logging.handlers.RotatingFileHandler)
+        for handler in logger.handlers
+    ):
+        return
+    handler = logging.handlers.RotatingFileHandler(
+        filename=log_dir / "telegram.log",
+        encoding="utf-8",
+        maxBytes=32 * 1024 * 1024,
+        backupCount=5,
+    )
+    handler.setFormatter(
+        logging.Formatter(
+            "[{asctime}] [{levelname:<8}] {name}: {message}",
+            "%Y-%m-%d %H:%M:%S",
+            style="{",
+        )
+    )
+    logger.addHandler(handler)
 
-handler = logging.handlers.RotatingFileHandler(
-    filename="logs/telegram.log",
-    encoding="utf-8",
-    maxBytes=32 * 1024 * 1024,
-    backupCount=5,
-)
-dt_fmt = "%Y-%m-%d %H:%M:%S"
-formatter = logging.Formatter(
-    "[{asctime}] [{levelname:<8}] {name}: {message}", dt_fmt, style="{"
-)
-handler.setFormatter(formatter)
-logger.addHandler(handler)
 
-bot = TelegramClient('Vial', API_ID, API_HASH).start(bot_token=API_TOKEN)
-tags = dict()
+configure_logging()
+logger = logging.getLogger(__name__)
 
 
-@bot.on(events.NewMessage(pattern="/all"))
-async def all_command(event):
-    message = ""
-    async for user in bot.iter_participants(event.chat):
-        if user.bot:
-            continue
-        message += f"@{user.username}\n"
+def create_bot() -> TelegramClient:
+    """Create a configured Telegram client without connecting during import.
 
+    Returns:
+        Telegram client with every command handler registered.
+
+    Raises:
+        RuntimeError: If one or more Telegram credentials are missing.
+        ValueError: If ``API_ID`` is not an integer.
+    """
+    if not all([API_HASH, API_ID, API_TOKEN]):
+        raise RuntimeError("API_HASH, API_ID and API_TOKEN are required")
+    client = TelegramClient("data/Vial", int(API_ID), API_HASH)
+    client.add_event_handler(all_command, events.NewMessage(pattern=r"^/all(?:@\w+)?$"))
+    client.add_event_handler(
+        tag_handler, events.NewMessage(pattern=r"^/tag(?:@\w+)?(?:\s|$)")
+    )
+    client.add_event_handler(
+        ping_handler, events.NewMessage(pattern=r"^/ping(?:@\w+)?(?:\s|$)")
+    )
+    client.add_event_handler(
+        list_tags_handler, events.NewMessage(pattern=r"^/tags(?:@\w+)?$")
+    )
+    client.add_event_handler(
+        untag_handler, events.NewMessage(pattern=r"^/untag(?:@\w+)?(?:\s|$)")
+    )
+    return client
+
+
+async def all_command(event: Any) -> None:
+    """Mention every non-bot participant that has a public username.
+
+    Args:
+        event: Telethon new-message event.
+    """
+    usernames = []
+    async for user in event.client.iter_participants(event.chat):
+        if not user.bot and user.username:
+            usernames.append(f"@{user.username}")
+    message = "\n".join(usernames) or "В чате нет пользователей с username."
     if event.is_reply:
         await event.respond(message, reply_to=event.reply_to_msg_id)
     else:
         await event.respond(message)
+    logger.info("/all received from %s", event.sender_id)
 
-    logging.info(f"`/all` command received from {event.sender_id}")
+
+def _parse_tag_arguments(raw_text: str) -> tuple[str, str] | None:
+    """Extract and normalize a username and tag from command text.
+
+    Args:
+        raw_text: Full Telegram message text.
+
+    Returns:
+        A ``(username, tag)`` pair without ``@``, or ``None`` if invalid.
+    """
+    arguments = raw_text.split()
+    if len(arguments) != 3 or not arguments[1].startswith("@"):
+        return None
+    username = arguments[1][1:].strip()
+    tag = arguments[2].strip().lower()
+    if not username or not tag:
+        return None
+    return username, tag
 
 
-@bot.on(events.NewMessage(pattern='/tag'))
-async def tag_handler(event):
-    if "/tags" in event.raw_text:
-        return
+async def tag_handler(event: Any) -> None:
+    """Add a Telegram username to a chat-local tag.
 
-    chat_id = event.chat_id
-
-    if chat_id not in tags:
-        tags[chat_id] = {}
-
-    args = event.raw_text.split()
-    if len(args) < 3:
+    Args:
+        event: Telethon new-message event.
+    """
+    parsed = _parse_tag_arguments(event.raw_text)
+    if parsed is None:
         await event.reply("Использование: /tag @user <tag>")
         return
-
-    username = args[1]
-    if not username.startswith('@'):
-        await event.reply("Укажите username, начиная с @")
-        return
-
-    username = username[1:]
-    tag = args[2].lower()
-
-    if tag not in tags[chat_id]:
-        tags[chat_id][tag] = []
-
-    if username not in tags[chat_id][tag]:
-        tags[chat_id][tag].append(username)
-        await event.reply(f"Пользователь @{username} добавлен в тег '{tag}'")
-    else:
+    username, tag = parsed
+    chat_tags = tags.setdefault(event.chat_id, {})
+    tagged_users = chat_tags.setdefault(tag, [])
+    if username in tagged_users:
         await event.reply(f"Пользователь @{username} уже есть в теге '{tag}'")
+        return
+    tagged_users.append(username)
+    await event.reply(f"Пользователь @{username} добавлен в тег '{tag}'")
+    logger.info("/tag @%s %s received from %s", username, tag, event.sender_id)
 
-    logging.info(f"`/tag @{username} {tag}` command "
-                 f"received from {event.sender_id}")
 
+async def ping_handler(event: Any) -> None:
+    """Reply with pong or mention all users assigned to a requested tag.
 
-@bot.on(events.NewMessage(pattern='/ping'))
-async def ping_handler(event):
-    chat_id = event.chat_id
-
-    args = event.raw_text.split()
-
-    if len(args) == 1:
+    Args:
+        event: Telethon new-message event.
+    """
+    arguments = event.raw_text.split()
+    if len(arguments) == 1:
         await event.reply("pong!")
-        logging.info(f"`/ping` command received from {event.sender_id}")
+        logger.info("/ping received from %s", event.sender_id)
         return
-
-    if chat_id not in tags or not tags[chat_id]:
-        await event.reply("В этом чате еще нет тегов")
+    if len(arguments) != 2:
+        await event.reply("Использование: /ping [tag]")
         return
-
-    tag = args[1].lower()
-    if tag not in tags[chat_id] or not tags[chat_id][tag]:
+    tag = arguments[1].lower()
+    tagged_users = tags.get(event.chat_id, {}).get(tag, [])
+    if not tagged_users:
         await event.reply(f"Тег '{tag}' не найден или пуст в этом чате")
         return
-
-    users_to_ping = "\n".join([f"@{u}" for u in tags[chat_id][tag]])
-    message = f"Пинг по тегу '{tag}':\n{users_to_ping}"
-
+    message = f"Пинг по тегу '{tag}':\n" + "\n".join(
+        f"@{username}" for username in tagged_users
+    )
     if event.is_reply:
         await event.respond(message, reply_to=event.reply_to_msg_id)
     else:
         await event.respond(message)
+    logger.info("/ping %s received from %s", tag, event.sender_id)
 
-    logging.info(f"`/ping {tag}` command received from {event.sender_id}")
 
+async def list_tags_handler(event: Any) -> None:
+    """List every tag and linked username configured for the current chat.
 
-@bot.on(events.NewMessage(pattern='/tags'))
-async def list_tags_handler(event):
-    chat_id = event.chat_id
-
-    if chat_id not in tags or not tags[chat_id]:
-        await event.reply("В этом чате еще нет тегов")
+    Args:
+        event: Telethon new-message event.
+    """
+    chat_tags = tags.get(event.chat_id, {})
+    if not chat_tags:
+        await event.reply("В этом чате ещё нет тегов")
         return
+    sections = []
+    for tag, tagged_users in sorted(chat_tags.items()):
+        links = "\n".join(
+            f"[{username}](https://t.me/{username})" for username in tagged_users
+        )
+        sections.append(f"• {tag}: {len(tagged_users)} пользователей\n{links}")
+    await event.reply("Теги в этом чате:\n" + "\n\n".join(sections), parse_mode="md")
+    logger.info("/tags received from %s", event.sender_id)
 
-    tag_list = "\n".join([f"• {tag}: {len(users)} пользователей\n" +
-                          "\n".join((f"[{user}](http://t.me/{user})"
-                                     for user in users)) + "\n"
-                         for tag, users in tags[chat_id].items()])
 
-    await event.reply(f"Теги в этом чате:\n{tag_list}", parse_mode="md")
+async def untag_handler(event: Any) -> None:
+    """Remove a Telegram username from a chat-local tag.
 
-    logging.info(f"`/tags` command received from {event.sender_id}")
-
-
-@bot.on(events.NewMessage(pattern='/untag'))
-async def untag_handler(event):
-    chat_id = event.chat_id
-
-    args = event.raw_text.split()
-    if len(args) < 3:
+    Args:
+        event: Telethon new-message event.
+    """
+    parsed = _parse_tag_arguments(event.raw_text)
+    if parsed is None:
         await event.reply("Использование: /untag @user <tag>")
         return
-
-    username = args[1]
-    if not username.startswith('@'):
-        await event.reply("Укажите username, начиная с @")
-        return
-
-    username = username[1:]
-    tag = args[2].lower()
-
-    if chat_id not in tags or tag not in tags[chat_id]:
-        await event.reply(f"Тег '{tag}' не найден в этом чате")
-        return
-
-    if username in tags[chat_id][tag]:
-        tags[chat_id][tag].remove(username)
-        await event.reply(f"Пользователь @{username} удален из тега '{tag}'")
-
-        if not tags[chat_id][tag]:
-            del tags[chat_id][tag]
-    else:
+    username, tag = parsed
+    chat_tags = tags.get(event.chat_id, {})
+    tagged_users = chat_tags.get(tag, [])
+    if username not in tagged_users:
         await event.reply(f"Пользователь @{username} не найден в теге '{tag}'")
+        return
+    tagged_users.remove(username)
+    if not tagged_users:
+        chat_tags.pop(tag, None)
+    if not chat_tags:
+        tags.pop(event.chat_id, None)
+    await event.reply(f"Пользователь @{username} удалён из тега '{tag}'")
+    logger.info("/untag @%s %s received from %s", username, tag, event.sender_id)
 
-    logging.info(f"`/untag @{username} {tag}` command "
-                 f"received from {event.sender_id}")
 
+def save_tags(
+    filename: str | os.PathLike[str] = TAGS_FILE,
+) -> tuple[bool, Exception | None]:
+    """Atomically save the in-memory tag store as UTF-8 JSON.
 
-def start_bot():
+    Args:
+        filename: Destination JSON path.
+
+    Returns:
+        ``(True, None)`` on success or ``(False, exception)`` on failure.
+    """
+    destination = Path(filename)
+    temporary = destination.with_suffix(destination.suffix + ".tmp")
     try:
-        bot.start()
-    except errors.FloodWaitError as e:
-        logging.warning(f"FloodWaitError, have to sleep {e.seconds} seconds")
-        sleep(e.seconds)
-        start_bot()
-
-
-def start_cycle():
-    try:
-        bot.run_until_disconnected()
-    except errors.FloodWaitError as e:
-        logging.warning(f"FloodWaitError, have to sleep {e.seconds} seconds")
-        sleep(e.seconds)
-        start_cycle()
-
-
-def save_tags(filename='tags.json'):
-    try:
-        with open(filename, 'w', encoding='utf-8') as f:
-            json_data = {str(chat_id): tags for chat_id, tags in tags.items()}
-            json.dump(json_data, f, ensure_ascii=False, indent=2)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        serialized = {str(chat_id): chat_tags for chat_id, chat_tags in tags.items()}
+        with temporary.open("w", encoding="utf-8") as stream:
+            json.dump(serialized, stream, ensure_ascii=False, indent=2)
+        os.replace(temporary, destination)
         return True, None
-    except (IOError, TypeError) as e:
-        return False, e
+    except (OSError, TypeError) as error:
+        temporary.unlink(missing_ok=True)
+        return False, error
 
 
-def load_tags(filename='tags.json'):
+def load_tags(
+    filename: str | os.PathLike[str] = TAGS_FILE,
+) -> tuple[bool, Exception | None]:
+    """Load a UTF-8 JSON tag store, treating a missing file as empty state.
+
+    Args:
+        filename: Source JSON path.
+
+    Returns:
+        ``(True, None)`` on success or ``(False, exception)`` for invalid data.
+    """
     global tags
-    if not os.path.exists(filename):
-        return False, "There is no such file"
-
-    try:
-        with open(filename, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-            tags = {int(chat_id): tags for chat_id, tags in data.items()}
+    source = Path(filename)
+    if not source.exists():
+        tags = {}
         return True, None
-    except (IOError, json.JSONDecodeError, ValueError) as e:
-        return False, e
+    try:
+        with source.open("r", encoding="utf-8") as stream:
+            raw_data = json.load(stream)
+        if not isinstance(raw_data, dict):
+            raise ValueError("Tag file root must be an object")
+        loaded: TagStore = {}
+        for raw_chat_id, chat_tags in raw_data.items():
+            if not isinstance(chat_tags, dict):
+                raise ValueError("Each chat entry must be an object")
+            loaded[int(raw_chat_id)] = {
+                str(tag): [str(username) for username in usernames]
+                for tag, usernames in chat_tags.items()
+                if isinstance(usernames, list)
+            }
+        tags = loaded
+        return True, None
+    except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
+        return False, error
 
 
-def main():
-    print("   --==[ Green Vial Bot CLI ]==--\n")
-
-    print("Trying to load tags from the tags.json file...")
-    res, err = load_tags()
-    if res:
-        print("Successfully loaded the files\n")
-    else:
-        print(f"An error occurred while loading files: {err}\n")
-    
-    start_bot()
-    start_cycle()
-
-    res, err = save_tags()
-    if res:
-        print("Successfully saved the files\n")
-    else:
-        print(f"An error occurred while saving files: {err}\n")
-    print("Bye!!")
+def main() -> None:
+    """Load persistent state, run the Telegram client, and save on shutdown."""
+    loaded, load_error = load_tags()
+    if not loaded:
+        logger.error("Unable to load tags: %s", load_error)
+    client = create_bot()
+    try:
+        client.start(bot_token=API_TOKEN)
+        client.run_until_disconnected()
+    finally:
+        saved, save_error = save_tags()
+        if not saved:
+            logger.error("Unable to save tags: %s", save_error)
+        client.disconnect()
 
 
 if __name__ == "__main__":
