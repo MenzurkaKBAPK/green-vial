@@ -10,9 +10,12 @@ sys.path.insert(0, str(DISCORD_ROOT))
 
 from commands.slash import (  # noqa: E402
     MSC,
+    _ceil_to_minute,
+    _is_valid_delayed_message,
     _parse_datetime,
     _parse_delay,
     _parse_mention,
+    _split_discord_message,
 )
 
 
@@ -33,6 +36,9 @@ class SchedulingTests(unittest.TestCase):
         )
         self.assertIsNone(_parse_delay("0m"))
         self.assertIsNone(_parse_delay("tomorrow"))
+        self.assertIsNone(_parse_delay(f"{'9' * 400}d"))
+        self.assertIsNone(_parse_delay(f"{'9' * 5000}d"))
+        self.assertIsNone(_parse_delay("999999999d"))
 
     def test_time_only_rolls_to_the_next_day(self) -> None:
         """Move a past time-only value to tomorrow in Moscow time."""
@@ -41,6 +47,22 @@ class SchedulingTests(unittest.TestCase):
             datetime.datetime(2026, 7, 16, 11, 30, tzinfo=MSC),
             _parse_datetime("11:30", now),
         )
+
+    def test_relative_delivery_never_rounds_earlier(self) -> None:
+        """Round sub-minute delivery timestamps toward the future."""
+        exact = datetime.datetime(2026, 7, 15, 12, 1, tzinfo=MSC)
+        with_seconds = exact - datetime.timedelta(seconds=1)
+        self.assertEqual(exact, _ceil_to_minute(exact))
+        self.assertEqual(exact, _ceil_to_minute(with_seconds))
+
+    def test_scheduled_messages_respect_discord_limits(self) -> None:
+        """Reject oversized DMs and split long generated responses."""
+        self.assertFalse(_is_valid_delayed_message(""))
+        self.assertTrue(_is_valid_delayed_message("a" * 1800))
+        self.assertFalse(_is_valid_delayed_message("a" * 1801))
+        chunks = _split_discord_message("a" * 4001)
+        self.assertEqual([2000, 2000, 1], [len(chunk) for chunk in chunks])
+        self.assertEqual(["Получен пустой ответ."], _split_discord_message(""))
 
     def test_invalid_or_past_absolute_dates_are_rejected(self) -> None:
         """Reject impossible dates and explicit dates in the past."""

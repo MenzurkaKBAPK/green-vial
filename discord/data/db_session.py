@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import sqlalchemy as sa
 import sqlalchemy.orm as orm
 from config import DB_ECHO
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import Session
 
 SqlAlchemyBase = orm.declarative_base()
@@ -13,7 +14,7 @@ __factory = None
 __engine = None
 
 
-def global_init(db_url: str) -> None:
+def global_init(db_url: str | URL) -> None:
     """Initialize the engine and create tables missing from an empty database.
 
     Args:
@@ -24,25 +25,30 @@ def global_init(db_url: str) -> None:
     """
     global __engine, __factory
 
-    if __factory:
+    if __factory is not None:
         return
 
     if not db_url:
         raise ValueError("Необходимо указать URL базы данных через аргумент")
 
-    __engine = sa.create_engine(
+    engine = sa.create_engine(
         db_url,
         echo=DB_ECHO,
         pool_pre_ping=True,
     )
-    __factory = orm.sessionmaker(
-        bind=__engine,
-        expire_on_commit=False,
-    )
+    try:
+        factory = orm.sessionmaker(
+            bind=engine,
+            expire_on_commit=False,
+        )
+        from . import __all_models  # noqa: F401
 
-    from . import __all_models  # noqa: F401
-
-    SqlAlchemyBase.metadata.create_all(__engine)
+        SqlAlchemyBase.metadata.create_all(engine)
+    except Exception:
+        engine.dispose()
+        raise
+    __engine = engine
+    __factory = factory
 
 
 def create_session() -> Session:

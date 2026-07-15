@@ -3,12 +3,14 @@
 import logging
 import os
 from pathlib import Path
-from urllib.parse import quote_plus
 
 from dotenv import load_dotenv
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import ArgumentError
 
 ROOT_DOTENV = Path(__file__).resolve().parents[1] / ".env"
-load_dotenv(ROOT_DOTENV if ROOT_DOTENV.exists() else None)
+if ROOT_DOTENV.exists():
+    load_dotenv(ROOT_DOTENV)
 
 
 def env(key: str, default: str | None = None) -> str | None:
@@ -47,23 +49,31 @@ def parse_bool(value: str | None, default: bool = False) -> bool:
     raise ValueError(f"Invalid boolean value: {value!r}")
 
 
-def get_database_url() -> str:
-    """Build a psycopg connection URL for the remote PostgreSQL database.
+def get_database_url() -> URL:
+    """Build a psycopg connection URL for the configured PostgreSQL database.
 
     ``DATABASE_URL`` can override the individual ``DB_*`` variables. Password,
     user, and database components are URL-escaped so special characters remain
     valid.
 
     Returns:
-        A SQLAlchemy-compatible PostgreSQL URL.
+        A parsed SQLAlchemy PostgreSQL URL using the psycopg 3 driver.
 
     Raises:
         RuntimeError: If one or more required ``DB_*`` variables are missing.
-        ValueError: If ``DB_PORT`` is not a valid TCP port.
+        ValueError: If the port or override URL is invalid.
     """
     database_url = env("DATABASE_URL")
     if database_url:
-        return database_url
+        try:
+            url = make_url(database_url)
+        except ArgumentError as error:
+            raise ValueError("DATABASE_URL is not a valid SQLAlchemy URL") from error
+        if url.drivername == "postgresql":
+            url = url.set(drivername="postgresql+psycopg")
+        if url.drivername != "postgresql+psycopg":
+            raise ValueError("DATABASE_URL must use PostgreSQL with the psycopg driver")
+        return url
 
     values = {
         "DB_NAME": env("DB_NAME"),
@@ -80,21 +90,32 @@ def get_database_url() -> str:
     if not 1 <= port <= 65535:
         raise ValueError("DB_PORT must be between 1 and 65535")
 
-    sslmode = quote_plus(env("DB_SSLMODE", "prefer"))
-    return (
-        "postgresql+psycopg://"
-        f"{quote_plus(values['DB_USER'])}:{quote_plus(values['DB_PASSWORD'])}"
-        f"@{values['DB_HOST']}:{port}/{quote_plus(values['DB_NAME'])}"
-        f"?sslmode={sslmode}"
+    sslmode = env("DB_SSLMODE", "require")
+    if sslmode not in {
+        "disable",
+        "allow",
+        "prefer",
+        "require",
+        "verify-ca",
+        "verify-full",
+    }:
+        raise ValueError("DB_SSLMODE is not recognized by PostgreSQL")
+
+    return URL.create(
+        drivername="postgresql+psycopg",
+        username=values["DB_USER"],
+        password=values["DB_PASSWORD"],
+        host=values["DB_HOST"],
+        port=port,
+        database=values["DB_NAME"],
+        query={"sslmode": sslmode},
     )
 
 
 DEBUG = parse_bool(env("DS_DEBUG"))
 DB_ECHO = parse_bool(env("DB_ECHO"))
 
-DATABASE_URL = get_database_url()
 DISCORD_TOKEN = env("DISCORD_TOKEN")
-APPLICATION_ID = env("APPLICATION_ID")
 _owner_id = env("DISCORD_OWNER_ID")
 DISCORD_OWNER_ID = int(_owner_id) if _owner_id else None
 YANDEX_CLOUD_CATALOG = env("YANDEX_CLOUD_CATALOG")

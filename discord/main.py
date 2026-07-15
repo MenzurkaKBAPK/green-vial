@@ -12,54 +12,63 @@ import commands.slash as slash
 import errors.errors as errors
 import events.events as events
 from config import (
-    DATABASE_URL,
     DISCORD_GUILD_ID,
     DISCORD_OWNER_ID,
     DISCORD_TOKEN,
     EMISSION_CHANNEL_ID,
     LOGGING_LEVEL,
+    get_database_url,
 )
 from data import db_session
 from data.bootstrap import ensure_owner
 from discord.ext import commands
-from methods import Bot, get_emission_info
+from methods import Bot, EmissionStatus, get_emission_info
 
 import discord
 from discord import app_commands
 
 
 def configure_logging() -> None:
-    """Configure rotating UTF-8 logs for the Discord client."""
+    """Configure console and rotating UTF-8 logs for the application."""
     log_dir = Path("logs")
     log_dir.mkdir(parents=True, exist_ok=True)
-    logger = logging.getLogger("discord")
-    logger.setLevel(LOGGING_LEVEL)
+    root_logger = logging.getLogger()
+    root_logger.setLevel(LOGGING_LEVEL)
+    logging.getLogger("discord").setLevel(LOGGING_LEVEL)
     logging.getLogger("discord.http").setLevel(LOGGING_LEVEL)
-    if any(
+    log_file = (log_dir / "discord.log").resolve()
+    formatter = logging.Formatter(
+        "[{asctime}] [{levelname:<8}] {name}: {message}",
+        "%Y-%m-%d %H:%M:%S",
+        style="{",
+    )
+    if not any(
         isinstance(handler, logging.handlers.RotatingFileHandler)
-        for handler in logger.handlers
+        and Path(handler.baseFilename).resolve() == log_file
+        for handler in root_logger.handlers
     ):
-        return
-    handler = logging.handlers.RotatingFileHandler(
-        filename=log_dir / "discord.log",
-        encoding="utf-8",
-        maxBytes=32 * 1024 * 1024,
-        backupCount=5,
-    )
-    handler.setFormatter(
-        logging.Formatter(
-            "[{asctime}] [{levelname:<8}] {name}: {message}",
-            "%Y-%m-%d %H:%M:%S",
-            style="{",
+        file_handler = logging.handlers.RotatingFileHandler(
+            filename=log_file,
+            encoding="utf-8",
+            maxBytes=32 * 1024 * 1024,
+            backupCount=5,
         )
-    )
-    logger.addHandler(handler)
+        file_handler.setFormatter(formatter)
+        root_logger.addHandler(file_handler)
+    if not any(
+        type(handler) is logging.StreamHandler for handler in root_logger.handlers
+    ):
+        stream_handler = logging.StreamHandler()
+        stream_handler.setFormatter(formatter)
+        root_logger.addHandler(stream_handler)
 
 
 configure_logging()
 logger = logging.getLogger(__name__)
 
-intents = discord.Intents.all()
+intents = discord.Intents.default()
+intents.members = True
+intents.message_content = True
 client = Bot(command_prefix="!", intents=intents)
 COMMAND_GUILD = discord.Object(id=DISCORD_GUILD_ID)
 
@@ -299,8 +308,10 @@ async def on_emission_update(bot: Bot) -> None:
         bot: Running Discord bot.
     """
     global emission_active
-    is_active = await asyncio.to_thread(get_emission_info)
-    if not is_active:
+    status = await asyncio.to_thread(get_emission_info)
+    if status is EmissionStatus.UNKNOWN:
+        return
+    if status is EmissionStatus.INACTIVE:
         emission_active = False
         return
     if emission_active:
@@ -314,7 +325,7 @@ async def on_emission_update(bot: Bot) -> None:
 
 
 async def on_send_dms(bot: Bot) -> None:
-    """Deliver due direct messages in one transaction.
+    """Deliver due direct messages using an isolated database session.
 
     Args:
         bot: Running Discord bot.
@@ -376,25 +387,58 @@ def persist_stats() -> None:
             unsorted_data.pop(key, None)
 
 
+async def _run_scheduler_iteration(
+    last_emission_check: float,
+    last_minute: datetime.datetime | None,
+    *,
+    monotonic_now: float | None = None,
+    current_minute: datetime.datetime | None = None,
+) -> tuple[float, datetime.datetime | None]:
+    """Run due background jobs with independent failure boundaries.
+
+    Args:
+        last_emission_check: Monotonic timestamp of the previous emission check.
+        last_minute: Wall-clock minute processed by the minute-based jobs.
+        monotonic_now: Optional monotonic timestamp supplied by tests.
+        current_minute: Optional wall-clock time supplied by tests.
+
+    Returns:
+        Updated emission timestamp and processed wall-clock minute.
+    """
+    check_time = time.monotonic() if monotonic_now is None else monotonic_now
+    if check_time - last_emission_check >= 45:
+        last_emission_check = check_time
+        try:
+            await on_emission_update(client)
+        except Exception:
+            logger.exception("Emission status update failed")
+
+    minute = current_minute or datetime.datetime.now()
+    minute = minute.replace(second=0, microsecond=0)
+    if minute != last_minute:
+        last_minute = minute
+        try:
+            await on_send_dms(client)
+        except Exception:
+            logger.exception("Delayed-message delivery failed")
+        try:
+            persist_stats()
+        except Exception:
+            logger.exception("Statistics persistence failed")
+
+    return last_emission_check, last_minute
+
+
 async def scheduler_loop() -> None:
     """Run periodic bot jobs on the Discord event loop without extra threads."""
     await client.wait_until_ready()
     last_emission_check = 0.0
     last_minute: datetime.datetime | None = None
     while not client.is_closed():
-        try:
-            monotonic_now = time.monotonic()
-            if monotonic_now - last_emission_check >= 45:
-                await on_emission_update(client)
-                last_emission_check = monotonic_now
-
-            current_minute = datetime.datetime.now().replace(second=0, microsecond=0)
-            if current_minute != last_minute:
-                await on_send_dms(client)
-                persist_stats()
-                last_minute = current_minute
-        except Exception:
-            logger.exception("Background scheduler iteration failed")
+        last_emission_check, last_minute = await _run_scheduler_iteration(
+            last_emission_check,
+            last_minute,
+        )
         await asyncio.sleep(1)
 
 
@@ -417,8 +461,10 @@ async def run_bot() -> None:
 
 def main() -> None:
     """Initialize the PostgreSQL schema and start the Discord bot process."""
-    db_session.global_init(DATABASE_URL)
+    if not DISCORD_TOKEN:
+        raise RuntimeError("DISCORD_TOKEN is required")
     try:
+        db_session.global_init(get_database_url())
         with db_session.session_scope() as session:
             ensure_owner(DISCORD_OWNER_ID, session)
         asyncio.run(run_bot())

@@ -3,6 +3,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 DISCORD_ROOT = Path(__file__).resolve().parents[1] / "discord"
 sys.path.insert(0, str(DISCORD_ROOT))
@@ -74,6 +75,35 @@ class DatabaseTests(unittest.TestCase):
             self.assertFalse(ensure_owner(owner_id, session))
             permissions = session.query(UserPermissions).one()
             self.assertEqual(0, permissions.permission_level)
+
+    def test_empty_permission_table_requires_configured_owner(self) -> None:
+        """Reject a fresh deployment that would have no authorized user."""
+        with db_session.session_scope() as session:
+            session.query(UserPermissions).delete()
+            session.query(User).delete()
+        with (
+            db_session.session_scope() as session,
+            self.assertRaisesRegex(RuntimeError, "DISCORD_OWNER_ID"),
+        ):
+            ensure_owner(None, session)
+
+    def test_failed_initialization_does_not_publish_broken_state(self) -> None:
+        """Dispose a failed engine and allow a clean initialization retry."""
+        db_session.dispose()
+        try:
+            with (
+                patch.object(
+                    db_session.SqlAlchemyBase.metadata,
+                    "create_all",
+                    side_effect=RuntimeError("schema failure"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "schema failure"),
+            ):
+                db_session.global_init("sqlite+pysqlite:///:memory:")
+            with self.assertRaisesRegex(RuntimeError, "not initialized"):
+                db_session.create_session()
+        finally:
+            db_session.global_init("sqlite+pysqlite:///:memory:")
 
 
 if __name__ == "__main__":

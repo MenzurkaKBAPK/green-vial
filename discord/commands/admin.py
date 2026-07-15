@@ -2,7 +2,7 @@
 
 import re
 
-from config import CHANNEL_TYPES, PERMISSION_LEVELS, PERMISSIONS
+from config import CHANNEL_TYPES, DISCORD_GUILD_ID, PERMISSION_LEVELS, PERMISSIONS
 from data.channels import Channels
 from data.permissions import UserPermissions
 from data.servers import Server
@@ -125,6 +125,7 @@ async def give_permissions(
         target_permissions = UserPermissions(user_id=target.id)
         db_sess.add(target_permissions)
     target_permissions.permission_level = requested_level
+    db_sess.commit()
     await ctx.reply("Полномочия обновлены.")
 
 
@@ -161,6 +162,7 @@ async def remove_permissions(
         return
 
     db_sess.delete(target_permissions)
+    db_sess.commit()
     await ctx.reply("Полномочия отозваны.")
 
 
@@ -227,6 +229,7 @@ async def add_new_channel(
             channel_type=CHANNEL_TYPES["NEW_CHANNEL"],
         )
     )
+    db_sess.commit()
     await ctx.reply("Канал зарегистрирован для создания личных комнат.")
 
 
@@ -268,6 +271,7 @@ async def remove_new_channel(
         return
 
     db_sess.delete(channel)
+    db_sess.commit()
     await ctx.reply("Канал больше не используется для создания личных комнат.")
 
 
@@ -287,7 +291,7 @@ async def sync(ctx: commands.Context, db_sess: Session, client: Bot) -> None:
     )[1]
     if PERMISSIONS["SYNC"] not in allowed_actions:
         return
-    await client.tree.sync()
+    await client.tree.sync(guild=discord.Object(id=DISCORD_GUILD_ID))
     await ctx.send("Синхронизация произведена.")
 
 

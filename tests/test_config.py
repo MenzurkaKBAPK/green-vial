@@ -53,11 +53,57 @@ class ConfigTests(unittest.TestCase):
         }
         with patch.dict(os.environ, environment, clear=True):
             url = self.config.get_database_url()
-        self.assertEqual(
-            "postgresql+psycopg://user%40example.test:p%40ss%2Fword"
-            "@pg.example.test:5433/green+vial?sslmode=require",
-            url,
-        )
+        self.assertEqual("postgresql+psycopg", url.drivername)
+        self.assertEqual("user@example.test", url.username)
+        self.assertEqual("p@ss/word", url.password)
+        self.assertEqual("pg.example.test", url.host)
+        self.assertEqual(5433, url.port)
+        self.assertEqual("green vial", url.database)
+        self.assertEqual("require", url.query["sslmode"])
+
+    def test_database_url_requires_tls_by_default(self) -> None:
+        """Disable plaintext fallback when no SSL mode is configured."""
+        environment = {
+            "DB_NAME": "green_vial",
+            "DB_HOST": "pg.example.test",
+            "DB_PORT": "5432",
+            "DB_USER": "green_vial",
+            "DB_PASSWORD": "secret",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            url = self.config.get_database_url()
+        self.assertEqual("require", url.query["sslmode"])
+
+    def test_database_url_override_selects_psycopg(self) -> None:
+        """Use psycopg 3 for a generic PostgreSQL override URL."""
+        environment = {
+            "DATABASE_URL": "postgresql://user:secret@pg.example.test/green_vial"
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            url = self.config.get_database_url()
+        self.assertEqual("postgresql+psycopg", url.drivername)
+
+    def test_database_url_rejects_invalid_override_and_ssl_mode(self) -> None:
+        """Report malformed URLs and unsupported PostgreSQL SSL modes."""
+        with (
+            patch.dict(os.environ, {"DATABASE_URL": "not a url"}, clear=True),
+            self.assertRaisesRegex(ValueError, "not a valid"),
+        ):
+            self.config.get_database_url()
+
+        environment = {
+            "DB_NAME": "green_vial",
+            "DB_HOST": "pg.example.test",
+            "DB_PORT": "5432",
+            "DB_USER": "green_vial",
+            "DB_PASSWORD": "secret",
+            "DB_SSLMODE": "sometimes",
+        }
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            self.assertRaisesRegex(ValueError, "DB_SSLMODE"),
+        ):
+            self.config.get_database_url()
 
     def test_database_url_reports_missing_variables(self) -> None:
         """List required variables when no database configuration is present."""

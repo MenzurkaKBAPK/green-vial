@@ -11,7 +11,13 @@ from data.phrases import Phrase
 from data.servers import Server
 from data.stats import Stats
 from data.users import User
-from methods import Bot, create_channel, delete_channel, get_key_by_value
+from methods import (
+    Bot,
+    create_channel,
+    delete_channel,
+    get_key_by_value,
+    save_channel_data,
+)
 from sqlalchemy.orm import Session, joinedload
 
 import discord
@@ -50,7 +56,7 @@ async def on_message(
 
 
 async def on_send_dms(bot: Bot, db_sess: Session) -> None:
-    """Deliver due direct messages and remove only successfully sent records.
+    """Deliver due direct messages and commit each successful removal.
 
     Args:
         bot: Running Discord bot.
@@ -66,14 +72,22 @@ async def on_send_dms(bot: Bot, db_sess: Session) -> None:
         .all()
     )
     for delayed_message in delayed_messages:
-        delivery_time = datetime.datetime(
-            year=delayed_message.year,
-            month=delayed_message.month,
-            day=delayed_message.day,
-            hour=delayed_message.hour,
-            minute=delayed_message.minute,
-            tzinfo=MSC,
-        )
+        try:
+            delivery_time = datetime.datetime(
+                year=delayed_message.year,
+                month=delayed_message.month,
+                day=delayed_message.day,
+                hour=delayed_message.hour,
+                minute=delayed_message.minute,
+                tzinfo=MSC,
+            )
+        except (TypeError, ValueError):
+            logger.error(
+                "Discarding delayed message %s with an invalid delivery time",
+                delayed_message.id,
+            )
+            db_sess.delete(delayed_message)
+            continue
         if delivery_time > now:
             continue
         try:
@@ -86,6 +100,7 @@ async def on_send_dms(bot: Bot, db_sess: Session) -> None:
             logger.exception("Unable to deliver delayed message %s", delayed_message.id)
             continue
         db_sess.delete(delayed_message)
+        db_sess.commit()
 
 
 async def on_voice_state_update(
@@ -120,8 +135,25 @@ async def on_voice_state_update(
                 .first()
             )
         if lobby is not None:
+            existing_key = private_channels.get(member.id)
+            if existing_key is not None:
+                existing_channel = member.guild.get_channel(existing_key[1])
+                if isinstance(existing_channel, discord.VoiceChannel):
+                    await member.move_to(existing_channel)
+                    return
+                private_channels.pop(member.id, None)
+                private_channels_list.discard(existing_key)
             new_channel = await create_channel(member, after, db_sess)
-            await member.move_to(new_channel)
+            try:
+                await member.move_to(new_channel)
+            except Exception:
+                try:
+                    await new_channel.delete()
+                except Exception:
+                    logger.exception(
+                        "Unable to remove private channel after a failed move"
+                    )
+                raise
             channel_key = (member.guild.id, new_channel.id)
             private_channels[member.id] = channel_key
             private_channels_list.add(channel_key)
@@ -145,7 +177,7 @@ async def on_guild_channel_delete(
     private_channels: dict[int, tuple[int, int]],
     private_channels_list: set[tuple[int, int]],
 ) -> None:
-    """Forget runtime state when a managed channel is deleted externally.
+    """Forget runtime and database state for an externally deleted channel.
 
     Args:
         channel: Deleted Discord guild channel.
@@ -153,7 +185,6 @@ async def on_guild_channel_delete(
         private_channels: Owner-to-channel mapping for live private channels.
         private_channels_list: Set of live private channel identifiers.
     """
-    del db_sess
     if not isinstance(channel, discord.VoiceChannel):
         return
     channel_key = (channel.guild.id, channel.id)
@@ -161,6 +192,22 @@ async def on_guild_channel_delete(
     if owner_id is not None:
         private_channels.pop(owner_id, None)
     private_channels_list.discard(channel_key)
+
+    server = db_sess.query(Server).filter_by(server_id=channel.guild.id).first()
+    if owner_id is not None:
+        user = db_sess.query(User).filter_by(user_id=owner_id).first()
+        if user is not None and server is not None:
+            await save_channel_data(channel, user.id, server.id, db_sess)
+
+    if server is None:
+        return
+    configured_channel = (
+        db_sess.query(Channels)
+        .filter_by(server_id=server.id, channel_id=channel.id)
+        .first()
+    )
+    if configured_channel is not None:
+        db_sess.delete(configured_channel)
 
 
 def on_stats_update(

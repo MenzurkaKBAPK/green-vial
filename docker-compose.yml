@@ -3,7 +3,6 @@ services:
     build:
       context: .
       dockerfile: discord/Dockerfile
-    container_name: ds
     restart: unless-stopped
     env_file:
       - .env
@@ -11,12 +10,16 @@ services:
       - discord_logs:/app/logs
     networks:
       - app-network
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
 
   telegram:
     build:
       context: .
       dockerfile: telegram/Dockerfile
-    container_name: tg
     restart: unless-stopped
     env_file:
       - .env
@@ -25,6 +28,11 @@ services:
       - telegram_data:/app/data
     networks:
       - app-network
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
 
 networks:
   app-network:

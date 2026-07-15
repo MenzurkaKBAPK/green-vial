@@ -17,6 +17,9 @@ DELAY_PATTERN = re.compile(
     r"(?:(\d+)d)?\s*(?:(\d+)h)?\s*(?:(\d+)m)?",
     re.IGNORECASE,
 )
+MAX_DELAYED_MESSAGE_LENGTH = 1800
+MAX_DISCORD_MESSAGE_LENGTH = 2000
+MAX_SCHEDULE_DELAY = datetime.timedelta(days=3650)
 
 
 def _parse_mention(value: str) -> int | None:
@@ -44,9 +47,14 @@ def _parse_delay(value: str) -> datetime.timedelta | None:
     match = DELAY_PATTERN.fullmatch(value.strip())
     if match is None or not any(match.groups()):
         return None
-    days, hours, minutes = (int(part or 0) for part in match.groups())
-    delay = datetime.timedelta(days=days, hours=hours, minutes=minutes)
-    return delay if delay > datetime.timedelta(0) else None
+    try:
+        days, hours, minutes = (int(part or 0) for part in match.groups())
+        delay = datetime.timedelta(days=days, hours=hours, minutes=minutes)
+    except (OverflowError, ValueError):
+        return None
+    if datetime.timedelta(0) < delay <= MAX_SCHEDULE_DELAY:
+        return delay
+    return None
 
 
 def _parse_datetime(
@@ -113,6 +121,49 @@ def _get_or_create_user(discord_user_id: int, db_sess: Session) -> User:
     return user
 
 
+def _ceil_to_minute(value: datetime.datetime) -> datetime.datetime:
+    """Round a timestamp up to the storage model's minute precision.
+
+    Args:
+        value: Exact delivery timestamp.
+
+    Returns:
+        The same minute when exact, otherwise the start of the next minute.
+    """
+    rounded = value.replace(second=0, microsecond=0)
+    if value == rounded:
+        return rounded
+    return rounded + datetime.timedelta(minutes=1)
+
+
+def _is_valid_delayed_message(message: str) -> bool:
+    """Return whether a scheduled message can fit in a prefixed Discord DM.
+
+    Args:
+        message: User-provided direct-message body.
+
+    Returns:
+        ``True`` for a non-empty body within the safe delivery limit.
+    """
+    return 0 < len(message) <= MAX_DELAYED_MESSAGE_LENGTH
+
+
+def _split_discord_message(message: str) -> list[str]:
+    """Split generated text into chunks accepted by the Discord API.
+
+    Args:
+        message: Complete response text.
+
+    Returns:
+        One or more chunks no longer than Discord's message limit.
+    """
+    content = message or "Получен пустой ответ."
+    return [
+        content[index : index + MAX_DISCORD_MESSAGE_LENGTH]
+        for index in range(0, len(content), MAX_DISCORD_MESSAGE_LENGTH)
+    ]
+
+
 def _queue_message(
     from_discord_id: int,
     to_discord_id: int,
@@ -129,6 +180,7 @@ def _queue_message(
         delivery_time: Timezone-aware target time.
         db_sess: Active SQLAlchemy session.
     """
+    delivery_time = _ceil_to_minute(delivery_time)
     from_user = _get_or_create_user(from_discord_id, db_sess)
     to_user = _get_or_create_user(to_discord_id, db_sess)
     db_sess.add(
@@ -163,7 +215,8 @@ async def gpt_command(inter: discord.Interaction, message: str) -> None:
     """
     await inter.response.defer()
     answer = await asyncio.to_thread(yagpt_interact, message)
-    await inter.followup.send(answer, ephemeral=False)
+    for chunk in _split_discord_message(answer):
+        await inter.followup.send(chunk, ephemeral=False)
 
 
 async def gepete_command(inter: discord.Interaction, message: str) -> None:
@@ -181,7 +234,8 @@ async def gepete_command(inter: discord.Interaction, message: str) -> None:
         .replace("меч", "член")
         .replace("Меч", "Член")
     )
-    await inter.followup.send(answer, ephemeral=False)
+    for chunk in _split_discord_message(answer):
+        await inter.followup.send(chunk, ephemeral=False)
 
 
 async def delayed_sending(
@@ -201,10 +255,18 @@ async def delayed_sending(
         db_sess: Active SQLAlchemy session.
     """
     await inter.response.defer(ephemeral=True)
+    if not _is_valid_delayed_message(message):
+        await inter.followup.send(
+            f"Сообщение должно содержать от 1 до {MAX_DELAYED_MESSAGE_LENGTH} "
+            "символов.",
+            ephemeral=True,
+        )
+        return
     parsed_delay = _parse_delay(delay)
     if parsed_delay is None:
         await inter.followup.send(
-            "Задержка должна иметь формат `0d 0h 0m` и быть больше нуля.",
+            "Задержка должна иметь формат `0d 0h 0m`, быть больше нуля "
+            "и не превышать 3650 дней.",
             ephemeral=True,
         )
         return
@@ -226,6 +288,7 @@ async def delayed_sending(
         datetime.datetime.now(MSC) + parsed_delay,
         db_sess,
     )
+    db_sess.commit()
     await inter.followup.send("Сообщение запланировано. Динь!", ephemeral=True)
 
 
@@ -246,6 +309,13 @@ async def scheduled_sending(
         db_sess: Active SQLAlchemy session.
     """
     await inter.response.defer(ephemeral=True)
+    if not _is_valid_delayed_message(message):
+        await inter.followup.send(
+            f"Сообщение должно содержать от 1 до {MAX_DELAYED_MESSAGE_LENGTH} "
+            "символов.",
+            ephemeral=True,
+        )
+        return
     delivery_time = _parse_datetime(date_time)
     if delivery_time is None:
         await inter.followup.send(
@@ -272,4 +342,5 @@ async def scheduled_sending(
         delivery_time,
         db_sess,
     )
+    db_sess.commit()
     await inter.followup.send("Сообщение запланировано. Динь!", ephemeral=True)

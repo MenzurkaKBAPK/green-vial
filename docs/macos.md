@@ -7,7 +7,8 @@
 - Git;
 - Python 3.13 или новее для локального запуска;
 - Docker Desktop для контейнерного запуска;
-- доступ к удалённой PostgreSQL и внешним API ботов.
+- доступ к удалённой PostgreSQL для обычного режима и внешним API
+  ботов.
 
 Проверьте установленные инструменты:
 
@@ -60,6 +61,30 @@ docker compose down
 git pull --ff-only
 docker compose up --build -d
 ```
+
+### Дополнительная локальная PostgreSQL
+
+Если для разработки нет доступа к удалённой БД, запустите локальный контейнер:
+
+```bash
+docker compose \
+  -f docker-compose.yml \
+  -f docker-compose.local.yml \
+  up --build -d
+```
+
+Для остановки укажите те же файлы:
+
+```bash
+docker compose \
+  -f docker-compose.yml \
+  -f docker-compose.local.yml \
+  down
+```
+
+Обычный `docker compose up` по-прежнему использует удалённую PostgreSQL. Базы
+данных двух режимов не синхронизируются. Диагностика ошибок доступа описана в
+[основном README](../README.md#диагностика-postgresql).
 
 ## Локальный запуск через Python
 

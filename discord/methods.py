@@ -1,6 +1,8 @@
 """Shared Discord bot helpers and the custom bot client."""
 
 import logging
+import re
+from enum import Enum
 from html.parser import HTMLParser
 from typing import Any
 
@@ -16,6 +18,14 @@ from sqlalchemy.orm import Session
 import discord
 
 logger = logging.getLogger(__name__)
+
+
+class EmissionStatus(Enum):
+    """Describe the validated state of the external emission tracker."""
+
+    ACTIVE = "active"
+    INACTIVE = "inactive"
+    UNKNOWN = "unknown"
 
 
 class HtmlToDict(HTMLParser):
@@ -117,12 +127,12 @@ class Bot(commands.Bot):
         logger.info("Logged in as %s", self.user)
 
 
-def get_emission_info() -> bool:
-    """Return whether the external STALCRAFT status indicates an emission.
+def get_emission_info() -> EmissionStatus:
+    """Read and validate the state reported by the STALCRAFT tracker.
 
     Returns:
-        ``True`` only when the expected status page was fetched and parsed as
-        an active emission. Network or schema failures return ``False``.
+        ``ACTIVE`` or ``INACTIVE`` for a recognized page, and ``UNKNOWN`` for
+        network failures or an unrecognized page structure.
     """
     try:
         response = requests.get(
@@ -132,10 +142,22 @@ def get_emission_info() -> bool:
         data = HtmlToDict().feed(response.text)
         emission_info = data["html"]["body"]["div"]["body"]["main"]["article"]
         risk_text = emission_info.get("h4", {}).get("data", [])
-        return not any("Risk Level" in text for text in risk_text)
-    except (requests.RequestException, KeyError, TypeError):
+        if not risk_text or not all(isinstance(text, str) for text in risk_text):
+            logger.warning("Emission status page has no recognized status heading")
+            return EmissionStatus.UNKNOWN
+        normalized_text = " ".join(risk_text).casefold()
+        if "risk level" in normalized_text:
+            return EmissionStatus.INACTIVE
+        if "emission" in normalized_text:
+            if re.search(r"\b(inactive|ended|over)\b", normalized_text):
+                return EmissionStatus.INACTIVE
+            if re.search(r"\b(active|progress|started)\b", normalized_text):
+                return EmissionStatus.ACTIVE
+        logger.warning("Emission status page has an unrecognized status heading")
+        return EmissionStatus.UNKNOWN
+    except (requests.RequestException, AttributeError, KeyError, TypeError):
         logger.exception("Unable to read emission status")
-        return False
+        return EmissionStatus.UNKNOWN
 
 
 def get_key_by_value(mapping: dict[Any, Any], search_value: Any) -> Any | None:
@@ -201,36 +223,43 @@ async def create_channel(
         category=voice_state.channel.category,
     )
 
-    permissions = dict(settings.permissions or {})
-    member_key = f"member/{member.id}"
-    permissions.setdefault(member_key, {}).update(
-        manage_channels=True,
-        read_messages=True,
-        manage_roles=True,
-    )
-
-    overwrites = channel.overwrites
-    roles = {role.id: role for role in await member.guild.fetch_roles()}
-    for target_key, values in permissions.items():
-        target_type, raw_id = target_key.split("/", maxsplit=1)
-        target_id = int(raw_id)
-        target = (
-            roles.get(target_id)
-            if target_type == "role"
-            else member.guild.get_member(target_id)
+    try:
+        permissions = dict(settings.permissions or {})
+        member_key = f"member/{member.id}"
+        permissions.setdefault(member_key, {}).update(
+            manage_channels=True,
+            read_messages=True,
+            manage_roles=True,
         )
-        if target is None and target_type == "member":
-            try:
-                target = await member.guild.fetch_member(target_id)
-            except discord.NotFound:
-                continue
-        if target is None:
-            continue
-        overwrite = overwrites.get(target, discord.PermissionOverwrite())
-        overwrite.update(**values)
-        overwrites[target] = overwrite
 
-    await channel.edit(overwrites=overwrites)
+        overwrites = channel.overwrites
+        roles = {role.id: role for role in await member.guild.fetch_roles()}
+        for target_key, values in permissions.items():
+            target_type, raw_id = target_key.split("/", maxsplit=1)
+            target_id = int(raw_id)
+            target = (
+                roles.get(target_id)
+                if target_type == "role"
+                else member.guild.get_member(target_id)
+            )
+            if target is None and target_type == "member":
+                try:
+                    target = await member.guild.fetch_member(target_id)
+                except discord.NotFound:
+                    continue
+            if target is None:
+                continue
+            overwrite = overwrites.get(target, discord.PermissionOverwrite())
+            overwrite.update(**values)
+            overwrites[target] = overwrite
+
+        await channel.edit(overwrites=overwrites)
+    except Exception:
+        try:
+            await channel.delete()
+        except Exception:
+            logger.exception("Unable to remove an incompletely configured channel")
+        raise
     return channel
 
 
@@ -260,6 +289,7 @@ async def delete_channel(
                 guild_id=server.id,
                 db_sess=db_sess,
             )
+            db_sess.commit()
     await voice_state.channel.delete()
 
 

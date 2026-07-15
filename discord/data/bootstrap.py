@@ -15,8 +15,15 @@ def ensure_owner(discord_user_id: int | None, db_sess: Session) -> bool:
 
     Returns:
         ``True`` when a user or permission record was created or updated.
+
+    Raises:
+        RuntimeError: If no owner is configured for an empty permission table.
     """
     if discord_user_id is None:
+        if db_sess.query(UserPermissions.id).first() is None:
+            raise RuntimeError(
+                "DISCORD_OWNER_ID is required when the permission table is empty"
+            )
         return False
     user = db_sess.query(User).filter_by(user_id=discord_user_id).first()
     changed = False
