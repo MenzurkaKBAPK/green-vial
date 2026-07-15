@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_ROOTS = (ROOT / "discord", ROOT / "telegram")
+PYTHON_ROOTS = (ROOT / "discord", ROOT / "telegram", ROOT / "tests")
 
 
 def _has_yield(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -23,20 +23,32 @@ def _has_yield(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
 
 
 class DocstringTests(unittest.TestCase):
-    """Enforce non-empty Google-style docstrings on all source callables."""
+    """Enforce non-empty Google-style docstrings throughout the project."""
+
+    def test_every_python_file_has_a_docstring(self) -> None:
+        """Require a non-empty module docstring for every Python file."""
+        missing = []
+        for python_root in PYTHON_ROOTS:
+            for path in python_root.rglob("*.py"):
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                if not (ast.get_docstring(tree) or "").strip():
+                    missing.append(str(path.relative_to(ROOT)))
+        self.assertEqual(
+            [], missing, "Missing module docstrings:\n" + "\n".join(missing)
+        )
 
     def test_every_function_and_class_has_a_docstring(self) -> None:
         """Require a docstring for every class, method, and function."""
         missing = []
-        for source_root in SOURCE_ROOTS:
-            for path in source_root.rglob("*.py"):
+        for python_root in PYTHON_ROOTS:
+            for path in python_root.rglob("*.py"):
                 tree = ast.parse(path.read_text(encoding="utf-8"))
                 for node in ast.walk(tree):
                     if (
                         isinstance(
                             node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
                         )
-                        and ast.get_docstring(node) is None
+                        and not (ast.get_docstring(node) or "").strip()
                     ):
                         missing.append(
                             f"{path.relative_to(ROOT)}:{node.lineno}:{node.name}"
@@ -46,8 +58,8 @@ class DocstringTests(unittest.TestCase):
     def test_parameterized_functions_use_google_args_sections(self) -> None:
         """Require an Args section whenever a callable accepts public arguments."""
         invalid = []
-        for source_root in SOURCE_ROOTS:
-            for path in source_root.rglob("*.py"):
+        for python_root in PYTHON_ROOTS:
+            for path in python_root.rglob("*.py"):
                 tree = ast.parse(path.read_text(encoding="utf-8"))
                 for node in ast.walk(tree):
                     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -72,8 +84,8 @@ class DocstringTests(unittest.TestCase):
     def test_generators_use_google_yields_sections(self) -> None:
         """Require a Yields section for every synchronous or async generator."""
         invalid = []
-        for source_root in SOURCE_ROOTS:
-            for path in source_root.rglob("*.py"):
+        for python_root in PYTHON_ROOTS:
+            for path in python_root.rglob("*.py"):
                 tree = ast.parse(path.read_text(encoding="utf-8"))
                 for node in ast.walk(tree):
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
