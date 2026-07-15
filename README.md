@@ -6,41 +6,29 @@ Green Vial объединяет двух ботов:
   статистикой, отложенными личными сообщениями и интеграцией с Yandex GPT;
 - Telegram-бота с командами `/all`, `/tag`, `/untag`, `/ping` и `/tags`.
 
-Discord-бот использует удалённую PostgreSQL. Локальный контейнер PostgreSQL и
-SQLite больше не требуются. При первом запуске в пустой базе автоматически
-создаются все таблицы, индексы и ограничения.
+Discord-бот подключается к удалённой PostgreSQL. Локальный контейнер PostgreSQL и
+SQLite не требуются. При первом запуске в пустой базе автоматически создаются
+таблицы, индексы и ограничения.
 
-## Быстрый запуск через Docker Compose
+## Установка и запуск
 
-Требуются Docker с Compose и доступ к удалённому серверу PostgreSQL.
+Выберите инструкцию для своей операционной системы:
 
-1. Создайте локальный файл окружения из шаблона:
+| Операционная система | Инструкция |
+| --- | --- |
+| Windows 10/11 | [Установка и запуск на Windows](docs/windows.md) |
+| Linux | [Установка и запуск на Linux](docs/linux.md) |
+| macOS | [Установка и запуск на macOS](docs/macos.md) |
 
-   ```powershell
-   Copy-Item .env.example .env
-   ```
+Для постоянного запуска рекомендуется Docker Compose. Локальный запуск через
+Python удобен для разработки и отладки.
 
-2. Замените демонстрационные значения в `.env`. В частности, укажите реальные
-   Discord/Telegram-токены и реквизиты PostgreSQL.
+## Настройка окружения
 
-3. Для полностью пустой БД задайте `DISCORD_OWNER_ID`. При старте этот Discord
-   пользователь будет идемпотентно создан с уровнем полномочий `Menzurka` (`0`),
-   после чего сможет выдавать остальные уровни.
+Перед запуском скопируйте `.env.example` в `.env` командой из инструкции для
+своей ОС и замените демонстрационные значения.
 
-4. Соберите и запустите сервисы:
-
-   ```powershell
-   docker compose up --build -d
-   docker compose logs -f
-   ```
-
-Compose запускает только приложения `discord` и `telegram`. Оба получают
-переменные через корневой `.env`; секреты не копируются в Docker-образы. Логи и
-данные Telegram хранятся в именованных томах.
-
-## Настройка PostgreSQL
-
-Обязательные переменные:
+### PostgreSQL
 
 | Переменная | Назначение | Значение в шаблоне |
 | --- | --- | --- |
@@ -50,84 +38,66 @@ Compose запускает только приложения `discord` и `teleg
 | `DB_USER` | пользователь БД | `usr` |
 | `DB_PASSWORD` | пароль БД | `'passwd'` |
 | `DB_SSLMODE` | режим TLS для psycopg | `prefer` |
+| `DB_ECHO` | вывод SQL-запросов в лог | `false` |
 
-Значения в `.env.example` намеренно нерабочие. Для провайдера, требующего TLS,
-задайте `DB_SSLMODE=require`. На стороне PostgreSQL должны быть разрешены
-подключения с IP-адреса хоста, где работает бот.
+Значения в `.env.example` намеренно нерабочие. Если провайдер требует TLS,
+установите `DB_SSLMODE=require`. На стороне PostgreSQL должны быть разрешены
+подключения с IP-адреса машины, где запущены боты.
 
-Вместо отдельных `DB_*` можно передать готовый `DATABASE_URL`. Он имеет приоритет.
+Вместо отдельных `DB_*` можно задать готовый `DATABASE_URL` — он имеет приоритет.
 Стандартный URL собирается для драйвера `postgresql+psycopg`; логин, пароль и имя
-БД экранируются безопасно. `DB_ECHO=true` включает диагностический SQL-лог.
+БД URL-кодируются.
 
-`SQLAlchemy.metadata.create_all()` подходит для первого развёртывания пустой БД.
-Для последующих изменений уже заполненной production-базы следует добавить
-Alembic: `create_all()` не выполняет миграции существующих таблиц.
+При первом подключении `SQLAlchemy.metadata.create_all()` создаёт схему в пустой
+БД. Для изменения уже заполненной production-схемы потребуются миграции Alembic:
+`create_all()` не изменяет существующие таблицы.
 
-## Остальные переменные окружения
+### Discord и Yandex GPT
 
-Полный список и безопасные заглушки находятся в `.env.example`.
+- `DISCORD_TOKEN` — токен Discord-бота;
+- `APPLICATION_ID` — Application ID приложения;
+- `DISCORD_OWNER_ID` — Discord ID первого владельца с уровнем `Menzurka` (`0`);
+- `DISCORD_GUILD_ID` — сервер для регистрации application-команд;
+- `EMISSION_CHANNEL_ID` — канал уведомлений STALCRAFT;
+- `YANDEX_CLOUD_CATALOG`, `YANDEX_API_KEY`, `YANDEX_GPT_MODEL` — параметры
+  Yandex GPT;
+- `DS_DEBUG` — подробное логирование Discord-бота.
 
-- Discord: `DISCORD_TOKEN`, `APPLICATION_ID`, `DISCORD_OWNER_ID`,
-  `DISCORD_GUILD_ID`, `EMISSION_CHANNEL_ID`, `DS_DEBUG`.
-- Yandex GPT: `YANDEX_CLOUD_CATALOG`, `YANDEX_API_KEY`, `YANDEX_GPT_MODEL`.
-- Telegram: `API_HASH`, `API_ID`, `API_TOKEN`, `TG_DEBUG`, `TAGS_FILE`.
+Для полностью пустой БД обязательно задайте `DISCORD_OWNER_ID`. Инициализация
+идемпотентна: повторный запуск не создаёт дубликаты владельца.
+
+### Telegram
+
+- `API_HASH`, `API_ID`, `API_TOKEN` — параметры Telegram API и bot token;
+- `TG_DEBUG` — подробное логирование Telegram-бота;
+- `TAGS_FILE` — JSON-файл тегов, по умолчанию `data/tags.json`.
 
 Булевы значения принимают формы `true/false`, `1/0`, `yes/no`, `on/off`.
-Произвольный Python-код из переменных окружения не выполняется.
 
-## Локальный запуск
+## Docker Compose
 
-Проект рассчитан на Python 3.13+.
+Compose запускает сервисы `discord` и `telegram`, передавая им корневой `.env` во
+время запуска. Секреты не копируются в образы. Логи и данные Telegram сохраняются
+в именованных Docker volumes.
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r discord\requirements.txt -r telegram\requirements.txt
-python discord\main.py
-```
+Открывать входящие порты не требуется: оба бота сами устанавливают исходящие
+соединения с внешними API и PostgreSQL.
 
-Telegram-бот запускается отдельно:
-
-```powershell
-python telegram\main.py
-```
-
-Импорт модулей не подключается к Discord или Telegram. Сетевое соединение
-создаётся только из `main()`.
-
-## Проверки
-
-```powershell
-python -m compileall -q discord telegram tests
-python -m unittest discover -s tests -v
-ruff check discord telegram tests
-ruff format --check discord telegram tests
-git diff --check
-```
-
-Тесты проверяют конфигурацию PostgreSQL, экранирование реквизитов, безопасный
-разбор булевых значений, создание схемы с нуля, связи отложенных сообщений,
-откат транзакций, начального владельца и наличие Google-style docstring у каждой
-функции, метода и класса.
-
-## Структура
+## Структура проекта
 
 ```text
 discord/            Discord-команды, события, ORM-модели и точка запуска
 telegram/           Telegram-команды, JSON-хранилище тегов и точка запуска
-tests/              автоматические проверки конфигурации, БД и docstring
+docs/               инструкции для Windows, Linux и macOS
+tests/              проверки конфигурации, БД, расписания и docstring
 .env.example        шаблон переменных без рабочих секретов
-docker-compose.yml  запуск двух ботов с подключением к удалённой PostgreSQL
-AUDIT.md            подробный журнал аудита и исправлений
+docker-compose.yml  запуск ботов с подключением к удалённой PostgreSQL
+pyproject.toml       настройки Ruff
 ```
 
 ## Безопасность
 
-`.env`, вложенные `.env`, локальные базы, сессии Telegram, логи, кэши и runtime
-data исключены из Git и Docker build context. Ранее эти файлы присутствовали в
-истории репозитория, поэтому все когда-либо записанные туда реальные токены и
-пароли следует отозвать или заменить. Удаление файла из текущего индекса не
-удаляет секрет из старых коммитов.
-
-Подробный перечень найденных ошибок, исправлений и ограничений приведён в
-[AUDIT.md](AUDIT.md).
+`.env`, вложенные `.env`, локальные базы, Telegram sessions, логи, кэши и runtime
+data исключены из Git и Docker build context. Не добавляйте рабочие токены в
+`.env.example` и исходный код. При случайной публикации секрета сначала отзовите
+или замените его, затем очищайте историю Git.
