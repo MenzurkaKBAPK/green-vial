@@ -15,19 +15,22 @@ tags: TagStore = {}
 
 
 def configure_logging() -> None:
-    """Configure console and rotating UTF-8 file logs for Telethon."""
+    """Configure console and rotating UTF-8 file logs for the application."""
     log_dir = Path("logs")
     log_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=LOGGING_LEVEL)
-    logger = logging.getLogger("telethon")
-    logger.setLevel(LOGGING_LEVEL)
+    root_logger = logging.getLogger()
+    root_logger.setLevel(LOGGING_LEVEL)
+    logging.getLogger("telethon").setLevel(LOGGING_LEVEL)
+    log_file = (log_dir / "telegram.log").resolve()
     if any(
         isinstance(handler, logging.handlers.RotatingFileHandler)
-        for handler in logger.handlers
+        and Path(handler.baseFilename).resolve() == log_file
+        for handler in root_logger.handlers
     ):
         return
     handler = logging.handlers.RotatingFileHandler(
-        filename=log_dir / "telegram.log",
+        filename=log_file,
         encoding="utf-8",
         maxBytes=32 * 1024 * 1024,
         backupCount=5,
@@ -39,7 +42,7 @@ def configure_logging() -> None:
             style="{",
         )
     )
-    logger.addHandler(handler)
+    root_logger.addHandler(handler)
 
 
 configure_logging()
@@ -123,12 +126,24 @@ async def tag_handler(event: Any) -> None:
         await event.reply("Использование: /tag @user <tag>")
         return
     username, tag = parsed
+    chat_created = event.chat_id not in tags
     chat_tags = tags.setdefault(event.chat_id, {})
+    tag_created = tag not in chat_tags
     tagged_users = chat_tags.setdefault(tag, [])
     if username in tagged_users:
         await event.reply(f"Пользователь @{username} уже есть в теге '{tag}'")
         return
     tagged_users.append(username)
+    saved, save_error = save_tags()
+    if not saved:
+        tagged_users.pop()
+        if tag_created:
+            chat_tags.pop(tag, None)
+        if chat_created:
+            tags.pop(event.chat_id, None)
+        logger.error("Unable to persist /tag change: %s", save_error)
+        await event.reply("Не удалось сохранить тег. Попробуйте ещё раз.")
+        return
     await event.reply(f"Пользователь @{username} добавлен в тег '{tag}'")
     logger.info("/tag @%s %s received from %s", username, tag, event.sender_id)
 
@@ -198,11 +213,26 @@ async def untag_handler(event: Any) -> None:
     if username not in tagged_users:
         await event.reply(f"Пользователь @{username} не найден в теге '{tag}'")
         return
-    tagged_users.remove(username)
+    username_index = tagged_users.index(username)
+    tagged_users.pop(username_index)
+    tag_removed = False
+    chat_removed = False
     if not tagged_users:
         chat_tags.pop(tag, None)
+        tag_removed = True
     if not chat_tags:
         tags.pop(event.chat_id, None)
+        chat_removed = True
+    saved, save_error = save_tags()
+    if not saved:
+        if chat_removed:
+            tags[event.chat_id] = chat_tags
+        if tag_removed:
+            chat_tags[tag] = tagged_users
+        tagged_users.insert(username_index, username)
+        logger.error("Unable to persist /untag change: %s", save_error)
+        await event.reply("Не удалось сохранить изменения. Попробуйте ещё раз.")
+        return
     await event.reply(f"Пользователь @{username} удалён из тега '{tag}'")
     logger.info("/untag @%s %s received from %s", username, tag, event.sender_id)
 
@@ -218,17 +248,22 @@ def save_tags(
     Returns:
         ``(True, None)`` on success or ``(False, exception)`` on failure.
     """
-    destination = Path(filename)
-    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    temporary: Path | None = None
     try:
+        destination = Path(filename)
+        temporary = destination.with_suffix(destination.suffix + ".tmp")
         destination.parent.mkdir(parents=True, exist_ok=True)
         serialized = {str(chat_id): chat_tags for chat_id, chat_tags in tags.items()}
         with temporary.open("w", encoding="utf-8") as stream:
             json.dump(serialized, stream, ensure_ascii=False, indent=2)
         os.replace(temporary, destination)
         return True, None
-    except (OSError, TypeError) as error:
-        temporary.unlink(missing_ok=True)
+    except (OSError, TypeError, ValueError) as error:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False, error
 
 

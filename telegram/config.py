@@ -7,7 +7,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 ROOT_DOTENV = Path(__file__).resolve().parents[1] / ".env"
-load_dotenv(ROOT_DOTENV if ROOT_DOTENV.exists() else None)
+if ROOT_DOTENV.exists():
+    load_dotenv(ROOT_DOTENV)
 
 
 def env(key: str, default: str | None = None) -> str | None:
