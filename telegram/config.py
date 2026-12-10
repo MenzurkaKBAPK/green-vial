@@ -53,5 +53,6 @@ API_HASH = env("API_HASH")
 API_ID = env("API_ID")
 API_TOKEN = env("API_TOKEN")
 TAGS_FILE = env("TAGS_FILE", "data/tags.json")
+PERMA_MESSAGES_FILE = env("PERMA_MESSAGES_FILE", "data/perma_messages.json")
 
 LOGGING_LEVEL = logging.DEBUG if DEBUG else logging.INFO
